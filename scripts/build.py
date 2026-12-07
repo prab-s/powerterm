@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
 APP_ID = "io.github.prab_s.PowerTerm"
 TARGETS = ("windows", "linux", "appimage", "flatpak", "deb", "msi")
-MODULES = ("PyInstaller", "PySide6", "paramiko", "psutil", "pyte", "keyring")
+MODULES = ("PyInstaller", "PySide6", "paramiko", "psutil", "pyte", "keyring", "serial")
 DEFAULT_VERSION = "0.1.0"
 PACKAGE_VERSION_RE = re.compile(r"[0-9][A-Za-z0-9.+~]*")
 
@@ -155,7 +155,7 @@ def windows_kit(work, version, target="windows"):
     folder = f"PowerTerm-{version}-{'windows' if target == 'windows' else 'windows-msi'}-build-kit"
     output = work / (folder + ".zip")
     # Explicit allowlist excludes Git history, credentials, caches and host binaries.
-    files = ("main.py", "powerterm.svg", "LICENSE", "requirements.txt",
+    files = ("main.py", "connections.py", "powerterm.svg", "LICENSE", "requirements.txt",
              "requirements-build.txt", "scripts/build.py", "scripts/windows_setup.py",
              "scripts/build-windows.bat", "scripts/console_ui.py", "scripts/windows_msi.py")
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -218,7 +218,7 @@ def build_flatpak(work, version, branch):
     files = stage / "files"
     source = files / "src"
     source.mkdir(parents=True)
-    for name in ("main.py", "powerterm.svg", "LICENSE", "requirements.txt"):
+    for name in ("main.py", "connections.py", "powerterm.svg", "LICENSE", "requirements.txt"):
         shutil.copy2(ROOT / name, source / name)
     write(source / "PACKAGE-VERSION.txt", version + "\n")
     write(source / "build.sh", """#!/bin/sh
@@ -242,7 +242,7 @@ python3 -m PyInstaller --noconfirm --clean --onedir --name powerterm \\
     license_dir.mkdir(parents=True)
     shutil.copy2(ROOT / "LICENSE", license_dir / "LICENSE")
     run("flatpak", "build-finish", "--command=powerterm", "--share=network", "--share=ipc",
-        "--socket=x11", "--socket=wayland", "--device=dri", "--filesystem=home",
+        "--socket=x11", "--socket=wayland", "--device=all", "--filesystem=home",
         "--talk-name=org.freedesktop.secrets", stage)
     repo = work / "flatpak-repo"
     run("flatpak", "build-export", repo, stage)
@@ -313,7 +313,7 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9._-]+", args.flatpak_branch):
         parser.error("invalid Flatpak branch")
-    for name in ("main.py", "powerterm.svg", "LICENSE", "requirements.txt"):
+    for name in ("main.py", "connections.py", "powerterm.svg", "LICENSE", "requirements.txt"):
         if not (ROOT / name).is_file():
             parser.error(f"missing required project file: {name}")
     available = {t: availability(t, args.flatpak_branch) for t in TARGETS}

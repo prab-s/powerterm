@@ -24,6 +24,26 @@ class TerminalRegressionTests(unittest.TestCase):
         self.terminal.deleteLater()
         self.app.processEvents()
 
+    def test_full_history_rollover_does_not_copy_or_rebuild_history(self):
+        from unittest.mock import patch
+        terminal = self.terminal
+        terminal.scrollback_limit = 100
+        terminal.screen = terminal._new_screen(80, 24)
+        import pyte
+        terminal.stream = pyte.Stream(terminal.screen)
+        terminal.stream.feed("".join(f"row {i}\r\n" for i in range(140)))
+        terminal.render_screen()
+        with patch.object(terminal, "_history_snapshot", side_effect=AssertionError("history copied")):
+            terminal._live_cursor_document_position()
+            for i in range(3):
+                terminal.stream.feed(f"new {i}\r\n")
+                terminal.render_screen()
+        expected = terminal._history_snapshot()
+        default = terminal.screen.default_char
+        text = "\n".join("".join(line.get(x, default).data for x in range(80))
+                         for line in expected)
+        self.assertEqual(terminal.toPlainText(), text)
+
     def test_bash_private_command_restores_history_state_and_suppresses_output(self):
         wrapped = bash_private_command("printf secret; printf error >&2")
         self.assertTrue(wrapped.startswith(" "))

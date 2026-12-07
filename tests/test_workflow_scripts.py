@@ -163,7 +163,7 @@ class BuildEnvironmentTests(unittest.TestCase):
                 self.assertIsNone(archive.testzip())
                 prefix = "PowerTerm-1.2.3-windows-build-kit/"
                 names = {name.removeprefix(prefix) for name in archive.namelist()}
-                self.assertEqual(names, {"main.py", "powerterm.svg", "LICENSE", "requirements.txt",
+                self.assertEqual(names, {"main.py", "connections.py", "powerterm.svg", "LICENSE", "requirements.txt",
                     "requirements-build.txt", "scripts/build.py", "scripts/windows_setup.py",
                     "scripts/build-windows.bat", "scripts/console_ui.py", "scripts/windows_msi.py", "WINDOWS-MSI.md",
                     "BUILD-WINDOWS.bat", "START-HERE.txt", "PACKAGE-VERSION.txt", "PACKAGE-TARGET.txt"})

@@ -9,6 +9,7 @@ pushing changes, and packaging PowerTerm.
 
 - [Run from source](#install)
 - [Terminal and file-browser usage](#layout)
+- [Serial, Bluetooth, and Telnet](#serial-bluetooth-and-telnet)
 - [Keyboard shortcuts](#useful-shortcuts)
 - [Find your configuration file](#finding-the-configuration-file)
 - [One-command development workflow](#one-command-workflow)
@@ -31,11 +32,78 @@ A deliberately compact cross-platform terminal/SSH client built with Python and 
 - **Menus:** Connection, Terminal, Files and View. Actions live in the menu that matches their purpose.
 - **Top toolbars:** three separate, labelled toolbars for Connection, Terminal and Files. They use platform icons, subtle dark gradients and visible button borders.
 - **Left / Files:** one context-sensitive file browser. Local tab = local filesystem; SSH tab = that session's SFTP filesystem.
-- **Left / Hosts:** saved SSH profiles plus a permanent **Local** entry.
+- **Left / Hosts:** saved connection profiles plus a permanent **Local** entry.
 - **Centre:** movable, closeable terminal session tabs.
 - **Bottom:** clickable, icon-labelled CPU, RAM, Disk, Network and USB controls for the active session.
 
 The app starts with no terminal session. There is no redundant Start toolbar action; the start page is only the empty-session launcher.
+
+## Serial, Bluetooth, and Telnet
+
+Use **More Connections** in the Connection ribbon, or the start-page buttons,
+for **USB / UART Serial**, **Bluetooth Serial**, and **Telnet**. To save a
+connection, open **Saved Hosts**, add a profile, and select its connection type.
+Existing profiles without a type continue to open over SSH. Double-click a saved
+profile to connect; use the usual tab controls to close it. After a session stops,
+press **R** to reconnect with the same settings.
+
+### USB / UART serial
+
+Plug in the adapter, refresh the port list, and select its serial port. The port
+field also accepts a manually entered name, such as `COM5`, `/dev/ttyUSB0`, or
+`/dev/ttyACM0`. Hover over a listed port to see its device description.
+
+Set the baud rate, data bits, parity, stop bits, and flow control to match your
+device. The defaults are 115200 baud, 8 data bits, no parity, 1 stop bit, and no
+flow control. DTR and RTS can be asserted or deasserted when opening the port;
+hardware flow control manages its corresponding control line automatically.
+Some boards reset when DTR/RTS changes, including changes made by the OS driver
+while opening a port.
+
+Select **Local echo** if the device does not echo typed characters. Choose the
+outgoing line ending (CR by default for serial) and text encoding (UTF-8 by
+default; Latin-1 and ASCII are also available). Pasted text uses these settings
+without shell bracketed-paste sequences. This is a text terminal, not a binary
+packet viewer.
+
+On Linux, your account needs access to the port, commonly through the `dialout`
+or `uucp` group, depending on your distribution. Group changes require a new
+login. On Windows, install the adapter manufacturer's driver if no COM port
+appears. A busy port must be released by the other application before connecting.
+
+### Classic Bluetooth serial
+
+Pair the device using your operating system's Bluetooth settings, then select
+its outgoing serial port in PowerTerm. On Windows this is usually a COM port.
+On Linux you may need to bind the device's SPP service to an RFCOMM device first;
+enter the resulting path, such as `/dev/rfcomm0`, manually if it is not listed.
+PowerTerm does not perform Bluetooth discovery, pairing, or RFCOMM binding.
+
+Only devices providing **classic Bluetooth SPP/RFCOMM serial** are supported.
+**BLE is not supported**, including Nordic UART Service, BLE bulbs, and other
+GATT devices. A device appearing in Bluetooth settings does not necessarily
+provide a serial service.
+
+### Telnet
+
+Enter the host and port (23 by default). Telnet is unencrypted; use it only where
+that is appropriate. Enter any username and password at the remote terminal's
+login prompts; PowerTerm does not store or inject Telnet passwords.
+
+PowerTerm handles Telnet option negotiation, server echo, binary transmission,
+`xterm` terminal-type requests, and window-size updates when the server supports
+NAWS. CRLF is the default outgoing line ending. Local echo is off by default;
+enable it when needed, taking care not to duplicate the server's echo.
+
+These three connection types use the normal tabbed terminal, search, saved
+commands, output saving, and split view. They show the local file browser;
+SFTP transfers and system statistics are available only for the appropriate
+local or SSH sessions. They do not run shell directory-tracking commands.
+
+Source installs require `pyserial` from `requirements.txt`. Packaging includes
+the transport module in Windows source kits and Linux builds. The experimental
+Flatpak enables device access for serial ports; host device permissions still
+apply.
 
 ## Terminal Find
 

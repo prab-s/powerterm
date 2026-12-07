@@ -29,6 +29,8 @@ import psutil
 import pyte
 import keyring
 
+from connections import StreamBackend
+
 from PySide6.QtCore import QDir, QEventLoop, QFileSystemWatcher, QObject, QStandardPaths, Qt, QTimer, Signal, QRect, QSize, QUrl
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QSyntaxHighlighter, QTextCharFormat, QTextCursor, QTextDocument
 from PySide6.QtWidgets import (
@@ -1228,9 +1230,9 @@ class TerminalWidget(QPlainTextEdit):
         if hasattr(backend, "take_output") and hasattr(backend, "output_available"):
             backend.output_available.connect(lambda b=backend: self._drain_backend_output(b))
         else:
-            backend.data.connect(self.feed)
-        backend.error.connect(lambda m: QMessageBox.warning(self, "Terminal", m))
-        backend.closed.connect(self._backend_closed)
+            backend.data.connect(lambda text, b=backend: self.feed(text) if self.backend is b else None)
+        backend.error.connect(lambda m, b=backend: QMessageBox.warning(self, "Terminal", m) if self.backend is b else None)
+        backend.closed.connect(lambda b=backend: self._backend_closed() if self.backend is b else None)
         self._send_resize()
         self.setFocus()
 
@@ -1491,7 +1493,7 @@ class TerminalWidget(QPlainTextEdit):
         later recalled command.
         """
         columns, lines = int(self.screen.columns), int(self.screen.lines)
-        history_rows = max(0, len(self._history_snapshot()) - lines)
+        history_rows = len(self.screen.history.top) if hasattr(self.screen, "history") else 0
         overlay = {}
         if prompt_snapshot is None and self._virtual_readline_prompt is not None:
             target = self._readline_redraw_target(text, previous_cursor)
@@ -1630,18 +1632,34 @@ class TerminalWidget(QPlainTextEdit):
         # next history row and every other document row keeps its position.
         # Update only pyte's dirty live rows instead of rebuilding and styling
         # all 10,000 history rows for each output packet.
+        removed_history = 0
+        previous_history = getattr(self, "_rendered_history_lines", [])
+        if self._rendered_history_count and history_first is not self._rendered_history_first:
+            removed_history = next((i for i, line in enumerate(previous_history)
+                                    if line is history_first), -1)
+        added_history = history_count - self._rendered_history_count + removed_history
         incremental = (
             self._rendered_rows is not None
             and not self._requires_full_document_rebuild
             and not self._readline_overlay
-            and history_count >= self._rendered_history_count
-            and (self._rendered_history_count == 0 or history_first is self._rendered_history_first)
+            and removed_history >= 0
+            and 0 <= added_history <= lines
+            and (not self._rendered_history_count or
+                 (previous_history and all(a is b for a, b in zip(
+                     previous_history[removed_history:], history_lines))))
             and len(self._rendered_rows) == self._rendered_history_count + lines
         )
         visible_lines = None
         if incremental:
-            rows = list(self._rendered_rows)
-            added_history = history_count - self._rendered_history_count
+            rows = list(self._rendered_rows[removed_history:])
+            if removed_history:
+                cursor = QTextCursor(self.document())
+                end = self.document().findBlockByNumber(removed_history).position()
+                cursor.setPosition(0)
+                cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+                cursor.removeSelectedText()
+                if selection:
+                    selection = tuple(max(0, position - end) for position in selection)
             if added_history:
                 rows.extend([None] * added_history)
                 cursor = QTextCursor(self.document())
@@ -1733,6 +1751,7 @@ class TerminalWidget(QPlainTextEdit):
                 cursor.endEditBlock()
 
             self._rendered_rows = rows
+            self._rendered_history_lines = history_lines
             self._rendered_history_count = history_count
             self._rendered_history_first = history_first
             try:
@@ -1780,7 +1799,7 @@ class TerminalWidget(QPlainTextEdit):
         x = max(0, min(columns - 1, int(getattr(self.screen.cursor, "x", 0))))
         y = max(0, min(rows - 1, int(getattr(self.screen.cursor, "y", 0))))
         # History rows precede the live screen in the document.
-        history_rows = max(0, len(self._history_snapshot()) - rows)
+        history_rows = len(self.screen.history.top) if hasattr(self.screen, "history") else 0
         return (history_rows + y) * (columns + 1) + x
 
     def paintEvent(self, event):
@@ -1813,7 +1832,10 @@ class TerminalWidget(QPlainTextEdit):
                 # Bracketed paste tells Bash/readline to insert multiline text
                 # into the editable buffer without treating embedded newlines
                 # as separate Enter presses. A later user Enter executes it.
-                self.backend.write("\x1b[200~" + text + "\x1b[201~")
+                if isinstance(self.backend, StreamBackend):
+                    self.backend.write(text)
+                else:
+                    self.backend.write("\x1b[200~" + text + "\x1b[201~")
 
     def find_terminal(self, backwards=False):
         if self._find_dialog is None:
@@ -2074,21 +2096,67 @@ class HostProfileDialog(QDialog):
     def __init__(self, profile=None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Host Profile")
+        self.setMinimumWidth(520)
         profile = profile or {}
         self.profile_id = profile.get("id") or str(uuid.uuid4())
+        self.connection_type = QComboBox()
+        for label, value in (("SSH", "ssh"), ("USB / UART serial", "serial"), ("Bluetooth serial (classic SPP)", "bluetooth"), ("Telnet", "telnet")):
+            self.connection_type.addItem(label, value)
+        self.connection_type.setCurrentIndex(max(0, self.connection_type.findData(profile.get("type", "ssh"))))
         self.name = QLineEdit(profile.get("name", ""))
         self.host = QLineEdit(profile.get("host", ""))
-        self.port = QSpinBox(); self.port.setRange(1, 65535); self.port.setValue(int(profile.get("port", 22)))
+        self.port = QSpinBox(); self.port.setRange(1, 65535); self.port.setValue(int(profile.get("port", 23 if profile.get("type") == "telnet" else 22)))
         self.username = QLineEdit(profile.get("username", ""))
         self.start_dir = QLineEdit(profile.get("start_dir", ""))
         self.start_dir.setPlaceholderText("Optional, e.g. /var/www")
 
         form = QFormLayout()
+        form.addRow("Connection type:", self.connection_type)
         form.addRow("Name:", self.name)
         form.addRow("Host:", self.host)
         form.addRow("Port:", self.port)
         form.addRow("Username:", self.username)
         form.addRow("Start folder:", self.start_dir)
+        self.device = QComboBox(); self.device.setEditable(True)
+        self.refresh_ports = QPushButton("Refresh ports")
+        port_row = QWidget(); port_layout = QHBoxLayout(port_row); port_layout.setContentsMargins(0, 0, 0, 0)
+        port_layout.addWidget(self.device); port_layout.addWidget(self.refresh_ports)
+        self.baudrate = QSpinBox(); self.baudrate.setRange(50, 4000000); self.baudrate.setValue(int(profile.get("baudrate", 115200)))
+        self.bytesize = QComboBox(); self.bytesize.addItems(["5", "6", "7", "8"]); self.bytesize.setCurrentText(str(profile.get("bytesize", 8)))
+        self.parity = QComboBox()
+        for label, value in (("None", "N"), ("Even", "E"), ("Odd", "O"), ("Mark", "M"), ("Space", "S")):
+            self.parity.addItem(label, value)
+        self.parity.setCurrentIndex(max(0, self.parity.findData(profile.get("parity", "N"))))
+        self.stopbits = QComboBox(); self.stopbits.addItems(["1", "1.5", "2"]); self.stopbits.setCurrentText(str(profile.get("stopbits", 1)).removesuffix(".0"))
+        self.flow_control = QComboBox()
+        for label, value in (("None", "none"), ("RTS/CTS", "rtscts"), ("XON/XOFF", "xonxoff"), ("DSR/DTR", "dsrdtr")):
+            self.flow_control.addItem(label, value)
+        self.flow_control.setCurrentIndex(max(0, self.flow_control.findData(profile.get("flow_control", "none"))))
+        self.dtr = QCheckBox("Assert DTR on open"); self.dtr.setChecked(profile.get("dtr", True))
+        self.rts = QCheckBox("Assert RTS on open"); self.rts.setChecked(profile.get("rts", True))
+        self.local_echo = QCheckBox("Echo typed input locally"); self.local_echo.setChecked(profile.get("local_echo", False))
+        self.line_ending = QComboBox(); self.line_ending.addItems(["CR", "LF", "CRLF"]); self.line_ending.setCurrentText(profile.get("line_ending", "CRLF" if profile.get("type") == "telnet" else "CR"))
+        self.encoding = QComboBox(); self.encoding.addItems(["utf-8", "latin-1", "ascii"]); self.encoding.setCurrentText(profile.get("encoding", "utf-8"))
+        self._serial_fields = [port_row, self.baudrate, self.bytesize, self.parity, self.stopbits, self.flow_control, self.dtr, self.rts]
+        for label, field in zip(("Serial port:", "Baud rate:", "Data bits:", "Parity:", "Stop bits:", "Flow control:", "DTR:", "RTS:"), self._serial_fields):
+            form.addRow(label, field)
+        self._stream_fields = [self.local_echo, self.line_ending, self.encoding]
+        for label, field in zip(("Local echo:", "Send line ending:", "Encoding:"), self._stream_fields):
+            form.addRow(label, field)
+        self._profile_form = form
+        self.refresh_ports.clicked.connect(self._refresh_serial_ports)
+        self._refresh_serial_ports()
+        if profile.get("device"):
+            self.device.setEditText(profile["device"])
+        self.connection_type.currentIndexChanged.connect(self._connection_type_changed)
+        self._last_type = profile.get("type", "ssh")
+        self._connection_type_changed()
+        self.flow_control.currentIndexChanged.connect(self._connection_type_changed)
+        self.connection_note = QLabel()
+        self.connection_note.setWordWrap(True)
+        form.addRow(self.connection_note)
+        self.connection_type.currentIndexChanged.connect(self._update_connection_note)
+        self._update_connection_note()
 
         note = QLabel("Host settings are stored in config.json. Remembered passwords are stored separately in the operating system credential store.")
         note.setWordWrap(True)
@@ -2104,11 +2172,71 @@ class HostProfileDialog(QDialog):
         layout.addWidget(note)
         layout.addWidget(buttons)
 
+    def _update_connection_note(self):
+        self.connection_note.setText({
+            "bluetooth": "Classic Bluetooth SPP only. Pair the device in OS settings and select its serial port. On Linux, bind an RFCOMM port first if required. BLE is not supported.",
+            "serial": "Select a detected port or enter its path manually. Your OS account needs permission to access the port. DTR/RTS settings apply when opening the port; hardware flow control manages the corresponding line automatically.",
+            "telnet": "Telnet is unencrypted. Enter login credentials in the terminal when prompted.",
+        }.get(self.connection_type.currentData(), ""))
+        self.connection_note.setVisible(bool(self.connection_note.text()))
+        self.connection_note.setMinimumHeight(max(0, self.connection_note.heightForWidth(480)))
+
+    def _refresh_serial_ports(self):
+        current = self.device.currentText()
+        self.device.clear()
+        try:
+            from serial.tools import list_ports
+            for port in list_ports.comports():
+                self.device.addItem(port.device)
+                self.device.setItemData(self.device.count() - 1, port.description, Qt.ItemDataRole.ToolTipRole)
+            self.device.setToolTip("Choose a port or enter one manually, e.g. COM5, /dev/ttyUSB0, /dev/rfcomm0. Pair classic Bluetooth devices in OS settings first. BLE is not supported.")
+        except (ImportError, OSError):
+            self.device.setToolTip("Install pyserial to enable serial connections.")
+        if current:
+            self.device.setEditText(current)
+
+    def _connection_type_changed(self):
+        kind = self.connection_type.currentData()
+        if kind != self._last_type:
+            if kind in ("ssh", "telnet"):
+                self.port.setValue(23 if kind == "telnet" else 22)
+            self._last_type = kind
+        serial = kind in ("serial", "bluetooth")
+        for field, visible in [(self.host, not serial), (self.port, not serial), (self.username, kind == "ssh"), (self.start_dir, kind == "ssh")]:
+            self._profile_form.setRowVisible(field, visible)
+        for field in self._serial_fields:
+            self._profile_form.setRowVisible(field, serial)
+        for field in self._stream_fields:
+            self._profile_form.setRowVisible(field, kind != "ssh")
+        self.dtr.setEnabled(self.flow_control.currentData() != "dsrdtr")
+        self.rts.setEnabled(self.flow_control.currentData() != "rtscts")
+
+    def accept(self):
+        profile = self.profile()
+        if profile["type"] in ("serial", "bluetooth"):
+            valid = bool(profile["device"])
+            message = "A serial port is required."
+        else:
+            valid = bool(profile["host"]) and (profile["type"] != "ssh" or bool(profile["username"]))
+            message = "Host is required; SSH also requires a username."
+        if not valid:
+            QMessageBox.warning(self, "Connection profile", message)
+            return
+        super().accept()
+
     def profile(self):
         host = self.host.text().strip()
         return {
             "id": self.profile_id,
-            "name": self.name.text().strip() or host,
+            "type": self.connection_type.currentData(),
+            "name": self.name.text().strip() or (self.device.currentText().strip() if self.connection_type.currentData() in ("serial", "bluetooth") else host),
+            "device": self.device.currentText().strip(),
+            "baudrate": self.baudrate.value(), "bytesize": int(self.bytesize.currentText()),
+            "parity": self.parity.currentData(), "stopbits": float(self.stopbits.currentText()),
+            "flow_control": self.flow_control.currentData(),
+            "dtr": self.dtr.isChecked(), "rts": self.rts.isChecked(),
+            "local_echo": self.local_echo.isChecked(), "line_ending": self.line_ending.currentText(),
+            "encoding": self.encoding.currentText(),
             "host": host,
             "port": self.port.value(),
             "username": self.username.text().strip(),
@@ -2139,6 +2267,7 @@ class QuickSshDialog(HostProfileDialog):
     def __init__(self, parent=None):
         super().__init__(parent=parent)
         self.setWindowTitle("Quick SSH")
+        self.connection_type.setEnabled(False)
         self.password = QLineEdit()
         self.password.setEchoMode(QLineEdit.EchoMode.Password)
         self.password.setPlaceholderText("Leave blank for SSH key / agent")
@@ -3881,7 +4010,7 @@ class SavedCommandDialog(QDialog):
         self.may_prompt.setChecked(bool(command.get("may_prompt", False)))
         self.may_prompt.setToolTip("Credentials are entered directly into the terminal. PowerTerm never stores a sudo/elevation password.")
         form = QFormLayout()
-        form.addRow("Name:", self.name)
+        form.addRow("Name (optional):", self.name)
         form.addRow("Command:", self.command)
         form.addRow("", self.confirm)
         form.addRow("", self.may_prompt)
@@ -4058,7 +4187,7 @@ class MainWindow(QMainWindow):
         files_tab = QWidget(); fl = QVBoxLayout(files_tab); fl.setContentsMargins(0,0,0,0); fl.addWidget(self.file_stack)
 
         self.host_tree = QTreeWidget()
-        self.host_tree.setHeaderLabels(["Name", "Host", "User", "Port"])
+        self.host_tree.setHeaderLabels(["Name", "Host / Device", "User / Type", "Port / Baud"])
         self.host_tree.setColumnWidth(0, 140)
         self.host_tree.itemDoubleClicked.connect(lambda item, col: self.connect_selected_host())
         self.host_add = QPushButton(self._std_icon(QStyle.StandardPixmap.SP_FileDialogNewFolder), "Add")
@@ -4348,6 +4477,11 @@ class MainWindow(QMainWindow):
         saved.clicked.connect(lambda: self.left_tabs.setCurrentIndex(0))
         centre = QVBoxLayout()
         centre.addWidget(title); centre.addWidget(subtitle); centre.addSpacing(18); centre.addWidget(local); centre.addWidget(ssh); centre.addWidget(saved)
+        for label, kind in (("USB / UART Serial…", "serial"), ("Bluetooth Serial…", "bluetooth"), ("Telnet…", "telnet")):
+            button = QPushButton(label)
+            button.setMinimumHeight(42)
+            button.clicked.connect(lambda checked=False, k=kind: self.quick_stream(k))
+            centre.insertWidget(centre.count() - 1, button)
         holder = QWidget(); holder.setLayout(centre)
         outer.addWidget(holder, 0, Qt.AlignmentFlag.AlignCenter)
         outer.addStretch(2)
@@ -4474,8 +4608,12 @@ class MainWindow(QMainWindow):
         self.action_side_by_side.setCheckable(True)
         self.action_about = self._make_action("About and\nUpdates", self._std_icon(QStyle.StandardPixmap.SP_MessageBoxInformation), self.show_about, tip="Show the PowerTerm version and check GitHub releases")
 
+        icon = self._std_icon(QStyle.StandardPixmap.SP_DriveNetIcon)
+        self.action_serial = self._make_action("USB / UART Serial…", icon, lambda: self.quick_stream("serial"))
+        self.action_bluetooth = self._make_action("Bluetooth Serial…", icon, lambda: self.quick_stream("bluetooth"))
+        self.action_telnet = self._make_action("Telnet…", icon, lambda: self.quick_stream("telnet"))
         connection = self.menuBar().addMenu("&Connection")
-        connection.addActions([self.action_local, self.action_ssh])
+        connection.addActions([self.action_local, self.action_ssh, self.action_serial, self.action_bluetooth, self.action_telnet])
         connection.addSeparator()
         connection.addAction(self.action_hosts)
 
@@ -4687,10 +4825,18 @@ class MainWindow(QMainWindow):
             layout.addWidget(label)
             return frame
 
+        more_connections = QToolButton()
+        more_connections.setText("More\nConnections")
+        more_connections.setIcon(self.action_serial.icon())
+        more_connections.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+        more_connections.setMinimumHeight(62)
+        more_connections.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        more_menu = QMenu(more_connections)
+        more_menu.addActions([self.action_serial, self.action_bluetooth, self.action_telnet])
+        more_connections.setMenu(more_menu)
         connection_buttons = [
-            action_button(self.action_local),
-            action_button(self.action_ssh),
-            action_button(self.action_hosts),
+            action_button(self.action_local), action_button(self.action_ssh),
+            more_connections, action_button(self.action_hosts),
         ]
         settings_button = action_button(self.action_settings)
         settings_button.setText("Appearance and\nTerminal Settings")
@@ -4812,7 +4958,7 @@ class MainWindow(QMainWindow):
                 add_group_item(child_group, gitem)
 
             for command in group.get("commands", []):
-                item = QTreeWidgetItem([command.get("name", command.get("command", "Command"))])
+                item = QTreeWidgetItem([(command.get("name") or "").strip() or command.get("command", "Command")])
                 item.setData(0, Qt.ItemDataRole.UserRole, ("command", command.get("id"), group.get("id")))
                 item.setToolTip(0, command.get("command", ""))
                 item.setIcon(0, self._std_icon(QStyle.StandardPixmap.SP_ArrowRight))
@@ -4865,7 +5011,7 @@ class MainWindow(QMainWindow):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         value = dlg.value()
-        if not value["name"] or not value["command"]:
+        if not value["command"]:
             return
         groups = self._command_groups()
         found = self._find_group(group_id, groups)
@@ -4987,7 +5133,7 @@ class MainWindow(QMainWindow):
         source, group, index = found
         clone = dict(source)
         clone["id"] = str(uuid.uuid4())
-        clone["name"] = clone.get("name", "Command") + " Copy"
+        clone["name"] = ((clone.get("name") or "").strip() or clone.get("command", "Command")) + " Copy"
         group.setdefault("commands", []).insert(index + 1, clone)
         self.host_store.save_command_groups(groups)
         self.reload_saved_commands_ui()
@@ -5007,7 +5153,7 @@ class MainWindow(QMainWindow):
         if command.get("confirm"):
             if QMessageBox.question(
                 self, "Run Command",
-                f"Run {command.get('name','this command')}?\n\n{command.get('command','')}"
+                f"Run {(command.get('name') or '').strip() or 'this command'}?\n\n{command.get('command','')}"
             ) != QMessageBox.StandardButton.Yes:
                 return
         text = command.get("command", "")
@@ -5235,6 +5381,9 @@ class MainWindow(QMainWindow):
             return
         profile = getattr(terminal, "profile", None)
         old_backend = getattr(terminal, "backend", None)
+        if profile and profile.get("type", "ssh") != "ssh":
+            self.start_stream(profile, terminal)
+            return
         if profile:
             password = getattr(old_backend, "password", "") if old_backend else ""
             backend = SshBackend(profile["host"], int(profile.get("port", 22)), profile["username"], password, self, autostart=False)
@@ -5305,7 +5454,7 @@ class MainWindow(QMainWindow):
 
     def _activate_session_ui(self):
         self.canvas.setCurrentWidget(self.session_splitter)
-        for b in (self.cpu_status,self.ram_status,self.disk_status,self.net_status,self.usb_status): b.setEnabled(self.terminal is not None)
+        for b in (self.cpu_status,self.ram_status,self.disk_status,self.net_status,self.usb_status): b.setEnabled(self.terminal is not None and self.mode in ("local", "ssh"))
 
     def open_local_terminal(self):
         try:
@@ -5319,6 +5468,39 @@ class MainWindow(QMainWindow):
             self.session_tab_changed(pane.indexOf(terminal), pane)
             self.install_cwd_reporting(); self.update_status()
         except Exception as exc: QMessageBox.warning(self,"Local Terminal",str(exc))
+
+    def quick_stream(self, kind):
+        dialog = HostProfileDialog({"type": kind}, self)
+        dialog.setWindowTitle({"serial": "USB / UART Serial", "bluetooth": "Bluetooth Serial", "telnet": "Telnet"}[kind])
+        dialog.connection_type.setEnabled(False)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            profile = dialog.profile()
+            self.start_stream(profile)
+
+    def start_stream(self, profile, terminal=None):
+        backend = StreamBackend(profile, self)
+        kind = profile["type"]
+        title = profile.get("name") or profile.get("device") or profile.get("host")
+        if terminal is None:
+            terminal = self._new_terminal_widget(kind + "-connecting", title, backend, profile)
+        else:
+            terminal.mode = kind + "-connecting"
+            terminal.remote_backend = None
+            terminal.set_backend(backend, reset=False)
+            pane = self._pane_for_terminal(terminal)
+            pane.setTabText(pane.indexOf(terminal), title)
+        backend.connected.connect(lambda t=terminal, b=backend: self._stream_connected(t, b))
+        pane = self._pane_for_terminal(terminal)
+        self.session_tab_changed(pane.indexOf(terminal), pane)
+        backend.start()
+
+    def _stream_connected(self, terminal, backend):
+        if terminal.backend is not backend:
+            return
+        terminal.mode = backend.profile["type"]
+        if terminal is self.active_session():
+            pane = self._pane_for_terminal(terminal)
+            self.session_tab_changed(pane.indexOf(terminal), pane)
 
     def quick_ssh(self):
         dialog=QuickSshDialog(self)
@@ -5398,7 +5580,13 @@ class MainWindow(QMainWindow):
         if not terminal:
             self.mode="none"; self.remote_backend=None; self.current_profile=None; self.source_status.setText("No active session"); self._update_ribbon_state(); return
         self.mode=terminal.mode; self.remote_backend=getattr(terminal,"remote_backend",None); self.current_profile=getattr(terminal,"profile",None)
-        if self.mode=="local":
+        if self.mode.split("-")[0] in ("serial", "bluetooth", "telnet") or self.mode == "closed":
+            self.file_stack.setCurrentWidget(self.local_file_page)
+            self.connection_progress.setVisible(self.mode.endswith("-connecting"))
+            label = (self.current_profile or {}).get("name", "Connection")
+            self.setWindowTitle(f"PowerTerm — {label}")
+        elif self.mode=="local":
+            self.connection_progress.hide()
             self.file_stack.setCurrentWidget(self.local_file_page); self.local_path_label.setText(self.local_model.filePath(self.local_tree.rootIndex()) or str(Path.home())); self.setWindowTitle("PowerTerm — Local")
         else:
             self.file_stack.setCurrentWidget(self.remote_file_page)
@@ -5452,7 +5640,10 @@ class MainWindow(QMainWindow):
         lf=local.font(0); lf.setBold(True); local.setFont(0,lf)
         local.setData(0,Qt.ItemDataRole.UserRole,"local"); self.host_tree.addTopLevelItem(local)
         for i,profile in enumerate(self.host_profiles):
-            item=QTreeWidgetItem([profile.get("name",profile.get("host","")),profile.get("host",""),profile.get("username",""),str(profile.get("port",22))])
+            kind = profile.get("type", "ssh")
+            destination = profile.get("device", "") if kind in ("serial", "bluetooth") else profile.get("host", "")
+            detail = str(profile.get("baudrate", 115200)) if kind in ("serial", "bluetooth") else str(profile.get("port", 23 if kind == "telnet" else 22))
+            item=QTreeWidgetItem([profile.get("name", destination), destination, profile.get("username", "") if kind == "ssh" else kind.upper(), detail])
             item.setIcon(0, self._std_icon(QStyle.StandardPixmap.SP_DriveNetIcon))
             item.setData(0,Qt.ItemDataRole.UserRole,i); self.host_tree.addTopLevelItem(item)
 
@@ -5463,7 +5654,6 @@ class MainWindow(QMainWindow):
         dialog=HostProfileDialog(parent=self)
         if dialog.exec()!=QDialog.DialogCode.Accepted:return
         profile=dialog.profile()
-        if not profile["host"] or not profile["username"]: QMessageBox.warning(self,"Host Profile","Host and username are required."); return
         self.host_profiles.append(profile); self.host_store.save(self.host_profiles); self.reload_hosts_ui()
 
     def edit_host(self):
@@ -5473,7 +5663,6 @@ class MainWindow(QMainWindow):
         idx=int(idx); dialog=HostProfileDialog(self.host_profiles[idx],self)
         if dialog.exec()!=QDialog.DialogCode.Accepted:return
         profile=dialog.profile()
-        if not profile["host"] or not profile["username"]: QMessageBox.warning(self,"Host Profile","Host and username are required."); return
         self.host_profiles[idx]=profile; self.host_store.save(self.host_profiles); self.reload_hosts_ui()
 
     def remove_host(self):
@@ -5488,7 +5677,11 @@ class MainWindow(QMainWindow):
         idx=self.selected_host_index()
         if idx is None:return
         if idx=="local": self.open_local_terminal(); return
-        profile=self.host_profiles[int(idx)]; stored=self.credential_store.get(profile)
+        profile=self.host_profiles[int(idx)]
+        if profile.get("type", "ssh") != "ssh":
+            self.start_stream(profile)
+            return
+        stored=self.credential_store.get(profile)
         if should_auto_connect_saved_password(self.terminal_settings.get("auto_connect_saved_password", False), stored):
             self.start_ssh(profile, stored)
             return
@@ -5616,6 +5809,7 @@ class MainWindow(QMainWindow):
 
     def install_cwd_reporting(self):
         if not self.terminal or not self.terminal.backend: return
+        if self.mode not in ("ssh", "local"): return
         if not self.terminal_settings.get("follow_terminal_in_file_browser"): return
         backend = self.terminal.backend
         if self.mode == "ssh" and not getattr(backend, "channel", None):
@@ -6340,9 +6534,13 @@ class MainWindow(QMainWindow):
             self.statusBar().clearMessage()
 
     def update_status(self):
-        if self.mode == "none": return
+        if self.mode in ("none", "closed", "ssh-connecting"): return
         if self.mode == "ssh": self.request_remote_stats(); return
-        if self.mode == "ssh-connecting": return
+        if self.mode != "local":
+            self.source_status.setText(f"{self.mode.upper()} {(self.current_profile or {}).get('name', '')}")
+            for widget in (self.cpu_status, self.ram_status, self.disk_status, self.net_status, self.usb_status):
+                widget.setEnabled(False)
+            return
         cpu = psutil.cpu_percent(None); mem = psutil.virtual_memory()
         try: disk_text = f"Disc {psutil.disk_usage(Path.home().anchor or '/').percent:.0f}%"
         except Exception: disk_text = "Disc ?"

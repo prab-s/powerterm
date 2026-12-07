@@ -48,7 +48,7 @@ def prepare_environment():
     run(python, "-m", "pip", "install", "-r", ROOT / "requirements-build.txt")
     run(python, "-m", "pip", "check")
     # Also catch missing shared libraries before attempting the test suite.
-    run(python, "-c", "from PySide6.QtWidgets import QApplication; import paramiko, psutil, pyte, keyring, PyInstaller")
+    run(python, "-c", "from PySide6.QtWidgets import QApplication; import paramiko, psutil, pyte, keyring, serial, PyInstaller")
     return python
 
 
