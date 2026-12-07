@@ -504,9 +504,76 @@ class TerminalRegressionTests(unittest.TestCase):
     def test_small_interactive_output_is_not_artificially_delayed(self):
         self.assertEqual(self.terminal.interactive_render_delay_ms, 0)
         self.assertLess(SshBackend.ssh_poll_interval, 0.01)
-        self.terminal.feed("x")
+        from unittest.mock import patch
+        with patch("main.time.monotonic", return_value=self.terminal._last_render_time + 0.100):
+            self.terminal.feed("x")
         self.assertEqual(self.terminal.screen.cursor.x, 1)
         self.assertFalse(self.terminal._input_pending)
+        self.assertTrue(self.terminal.toPlainText().startswith("x"))
+        self.assertFalse(self.terminal._render_pending)
+        self.assertFalse(self.terminal._render_timer.isActive())
+
+    def test_busy_small_packets_are_batched_and_idle_echo_cancels_queued_render(self):
+        from unittest.mock import patch
+        terminal = self.terminal
+        terminal._last_render_time = 0.0
+        terminal.feed("prompt> ")
+        rendered_at = terminal._last_render_time
+        # Simulate many tiny packets within the same frame without sleeping.
+        with patch("main.time.monotonic", return_value=rendered_at + 0.001):
+            for _ in range(100):
+                terminal.feed("x")
+        self.assertTrue(terminal._render_pending)
+        self.assertTrue(terminal._render_timer.isActive())
+        self.assertNotIn("prompt> xxxx", terminal.toPlainText())
+        # A fresh keystroke after idle must also cancel the pending timer,
+        # otherwise it produces a redundant expensive redraw after this one.
+        with patch("main.time.monotonic", return_value=rendered_at + 0.100):
+            terminal.feed("y")
+        self.assertIn("xxxx", terminal.toPlainText())
+        self.assertIn("y", terminal.toPlainText())
+        self.assertFalse(terminal._render_pending)
+        self.assertFalse(terminal._render_timer.isActive())
+
+    def test_completed_erase_is_not_replayed_on_later_keystrokes(self):
+        from unittest.mock import patch
+        terminal = self.terminal
+        terminal.feed("\r\x1b[Kprompt> ")
+        with patch.object(terminal, "setPlainText", wraps=terminal.setPlainText) as rebuild:
+            for character in "abcdefghijklmnopqrstuvwxyz":
+                terminal._last_render_time = 0.0
+                terminal.feed(character)
+            rebuild.assert_not_called()
+        self.assertTrue(terminal.toPlainText().startswith("prompt> abcdefghijklmnopqrstuvwxyz"))
+
+    def test_split_delete_is_processed_once_and_preserves_following_input(self):
+        from unittest.mock import patch
+        terminal = self.terminal
+        terminal.feed("abcdef\r\x1b[2C")
+        terminal.render_screen()
+        terminal.feed("\x1b[2")
+        with patch.object(terminal, "setPlainText", wraps=terminal.setPlainText) as rebuild:
+            terminal.feed("P")
+            self.assertEqual(rebuild.call_count, 1)
+            terminal._last_render_time = 0.0
+            terminal.feed("Z")
+            self.assertEqual(rebuild.call_count, 1)
+        self.assertTrue(terminal.toPlainText().startswith("abZf"))
+
+    def test_cached_rows_preserve_colour_changes_without_text_changes(self):
+        from PySide6.QtGui import QTextCursor
+        terminal = self.terminal
+        terminal.feed("X")
+        terminal.render_screen()
+        cursor = QTextCursor(terminal.document())
+        cursor.setPosition(1)
+        old_colour = cursor.charFormat().foreground().color()
+        terminal.feed("\r\x1b[31mX")
+        terminal.render_screen()
+        cursor = QTextCursor(terminal.document())
+        cursor.setPosition(1)
+        self.assertNotEqual(cursor.charFormat().foreground().color(), old_colour)
+        self.assertTrue(terminal.toPlainText().startswith("X"))
 
     def test_saved_password_auto_connect_preference_is_safe(self):
         self.assertTrue(should_auto_connect_saved_password(True, "secret"))
@@ -739,6 +806,48 @@ class TerminalRegressionTests(unittest.TestCase):
             self.assertIs(window._active_session_pane, window.session_tabs)
             window.close_session_tab(0, window.session_tabs)
             self.assertIs(window.active_session(), terminals[1])
+        finally:
+            window.close()
+
+    def test_sidebar_toggle_fully_reclaims_space_and_restores_width_and_tab(self):
+        window = MainWindow()
+        try:
+            window.show()
+            self.app.processEvents()
+            window.left_tabs.setCurrentIndex(2)
+            window.main_splitter.setSizes([310, 1000])
+            self.app.processEvents()
+            sidebar_width = window.main_splitter.sizes()[0]
+            canvas_width = window.canvas.width()
+            window.sidebar_toggle_button.click()
+            self.app.processEvents()
+            self.assertTrue(window.left_tabs.isHidden())
+            self.assertEqual(window.main_splitter.sizes()[0], 0)
+            self.assertEqual(window.canvas.width(), window.main_splitter.width())
+            self.assertGreater(window.canvas.width(), canvas_width)
+            self.assertTrue(window.sidebar_toggle_button.isVisible())
+            self.assertFalse(window.action_sidebar.isChecked())
+            window.sidebar_toggle_button.click()
+            self.app.processEvents()
+            self.assertFalse(window.left_tabs.isHidden())
+            self.assertEqual(window.left_tabs.currentIndex(), 2)
+            self.assertAlmostEqual(window.main_splitter.sizes()[0], sidebar_width, delta=2)
+            self.assertTrue(window.action_sidebar.isChecked())
+            for action, index in ((window.action_hosts, 0), (window.action_show_files, 1), (window.action_commands, 2)):
+                window.set_sidebar_visible(False)
+                action.trigger()
+                self.app.processEvents()
+                self.assertFalse(window.left_tabs.isHidden())
+                self.assertEqual(window.left_tabs.currentIndex(), index)
+            window.set_sidebar_visible(False)
+            window.resize(1100, 750)
+            window.session_tab_changed(-1)
+            self.app.processEvents()
+            self.assertTrue(window.left_tabs.isHidden())
+            self.assertTrue(window.sidebar_toggle_button.isVisible())
+            window.sidebar_toggle_button.click()
+            self.app.processEvents()
+            self.assertAlmostEqual(window.main_splitter.sizes()[0], sidebar_width, delta=2)
         finally:
             window.close()
 

@@ -899,6 +899,11 @@ class TerminalWidget(QPlainTextEdit):
         self.backend = None
         self._session_active = False
         self._render_pending = False
+        self._last_render_time = 0.0
+        self._render_timer = QTimer(self)
+        self._render_timer.setSingleShot(True)
+        self._render_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._render_timer.timeout.connect(self.render_screen)
         self._input_pending = False
         self._input_buffer = deque()
         self._backend_drain_pending = False
@@ -1196,6 +1201,9 @@ class TerminalWidget(QPlainTextEdit):
         self.stream = pyte.Stream(self.screen)
         self._input_buffer.clear()
         self._input_pending = False
+        self._render_timer.stop()
+        self._render_pending = False
+        self._last_render_time = 0.0
         self._history_scrolled = False
         self._history_offset = 0
         self._deferred_output.clear()
@@ -1364,7 +1372,13 @@ class TerminalWidget(QPlainTextEdit):
             except Exception:
                 pass
         redraw_probe = self._redraw_control_tail + text
-        delete_matches = tuple(self.DELETE_CHARACTER_RE.finditer(redraw_probe))
+        tail_length = len(self._redraw_control_tail)
+        # Retain the tail to recognise split controls, but never replay a
+        # completed erase/delete just because it remains in that tail.
+        delete_matches = tuple(match for match in self.DELETE_CHARACTER_RE.finditer(redraw_probe)
+                               if match.end() > tail_length)
+        has_redraw_erase = any(match.end() > tail_length
+                              for match in self.REDRAW_ERASE_RE.finditer(redraw_probe))
         has_delete = bool(delete_matches)
         # The pyte tail correction is only for Readline's compact history
         # replacement redraw: it moves vertically to an older wrapped row,
@@ -1404,7 +1418,7 @@ class TerminalWidget(QPlainTextEdit):
         # PTY/SSH reads may split a sequence such as CSI 5 P into "ESC[5"
         # and "P". Keep a short tail so destructive redraw controls are
         # recognised even when their bytes arrive in separate callbacks.
-        self._requires_full_document_rebuild |= bool(self.REDRAW_ERASE_RE.search(redraw_probe))
+        self._requires_full_document_rebuild |= has_redraw_erase
         if has_delete:
             if requires_tail_cleanup:
                 self._clear_shortened_readline_tail(previous_cursor)
@@ -1423,17 +1437,23 @@ class TerminalWidget(QPlainTextEdit):
         # and cursor movement arrive as control sequences and must be visible
         # in the next GUI turn. Ordinary output remains coalesced briefly.
         interactive_redraw = (
-            bool(self.REDRAW_ERASE_RE.search(redraw_probe))
+            has_redraw_erase
             or redraw_target is not None
             or "\x12" in text
         )
-        if interactive_redraw:
+        since_render = time.monotonic() - self._last_render_time
+        idle_echo = len(text) <= 512 and since_render >= 0.016
+        if interactive_redraw or idle_echo:
+            # Ordinary typed characters usually contain no ANSI controls.
+            # Paint their echo immediately after an idle period, just like
+            # readline redraws, instead of charging every key a frame delay.
             self.render_screen()
         elif not self._render_pending:
             self._render_pending = True
-            # Coalesce ordinary command output. Rendering every small SSH
-            # packet makes a busy terminal monopolise the Qt event loop.
-            QTimer.singleShot(16, self.render_screen)
+            # Limit sustained small-packet output to one frame per 16 ms.
+            # Wait only the remainder of that frame, not another full frame.
+            delay = max(1, int(16 - since_render * 1000 + 0.999)) if len(text) <= 512 else 16
+            self._render_timer.start(delay)
         if self._input_buffer and not self._input_pending:
             self._input_pending = True
             QTimer.singleShot(8, self._process_input_batch)
@@ -1610,6 +1630,7 @@ class TerminalWidget(QPlainTextEdit):
             cursor.insertText(text[pos:], base)
 
     def render_screen(self):
+        self._render_timer.stop()
         self._render_pending = False
         live_view = self._is_live_view()
         # setPlainText() is needed when scrollback gains or loses rows, but it
@@ -1674,9 +1695,10 @@ class TerminalWidget(QPlainTextEdit):
                     continue
                 line = self._copy_terminal_line(self.screen.buffer[live_y])
                 default_cell = getattr(self.screen, "default_char", None)
-                row = tuple((cell.data if cell is not None else " ",
-                             self._cell_style_key(cell) if cell is not None else None)
-                            for cell in (line.get(x, default_cell) for x in range(columns)))
+                # pyte Char values are immutable tuples containing both the
+                # glyph and its style. Reuse them directly instead of rebuilding
+                # a second style tuple for every cell on every keystroke.
+                row = tuple(line.get(x, default_cell) for x in range(columns))
                 index = history_count + live_y
                 if rows[index] != row:
                     rows[index] = row
@@ -1691,10 +1713,7 @@ class TerminalWidget(QPlainTextEdit):
             if not incremental:
                 rows = []
                 for line in visible_lines:
-                    cells = [line.get(x, default_cell) for x in range(columns)]
-                    rows.append(tuple((cell.data if cell is not None else " ",
-                                       self._cell_style_key(cell) if cell is not None else None)
-                                      for cell in cells))
+                    rows.append(tuple(line.get(x, default_cell) for x in range(columns)))
 
             # Establish a fixed-size document once. Subsequent redraws update
             # only changed blocks, which is dramatically cheaper for readline
@@ -1706,7 +1725,7 @@ class TerminalWidget(QPlainTextEdit):
             # a shorter history entry replaces a longer one.
             if (not incremental and (self._requires_full_document_rebuild or self._rendered_rows is None
                     or len(self._rendered_rows) != len(rows))):
-                plain = "\n".join("".join(cell[0] or " " for cell in row) for row in rows)
+                plain = "\n".join("".join((cell.data or " ") if cell is not None else " " for cell in row) for row in rows)
                 self.setPlainText(plain)
                 changed = range(len(rows))
                 # Applying a QTextCharFormat run-by-run to thousands of old
@@ -1787,6 +1806,7 @@ class TerminalWidget(QPlainTextEdit):
             self.horizontalScrollBar().setValue(0)
 
         self._cursor_on = self._session_active
+        self._last_render_time = time.monotonic()
         self.viewport().update()
 
     def _is_live_view(self):
@@ -4280,7 +4300,7 @@ class MainWindow(QMainWindow):
         splitter.addWidget(self.left_tabs)
         splitter.addWidget(self.canvas)
 
-        # The navigation pane may be made narrow, but never collapsed to zero.
+        # Dragging keeps navigation usable; the sidebar toggle hides it fully.
         self.left_tabs.setMinimumWidth(220)
         splitter.setCollapsible(0, False)
         splitter.setCollapsible(1, False)
@@ -4289,6 +4309,7 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         self.main_splitter = splitter
+        self._sidebar_width = 380
         self.setCentralWidget(splitter)
 
         self.source_status=QLabel("No active session"); self.source_status.setStyleSheet("QLabel { padding: 0 8px; }"); self.statusBar().addWidget(self.source_status,1)
@@ -4474,7 +4495,7 @@ class MainWindow(QMainWindow):
         saved.setIcon(self._std_icon(QStyle.StandardPixmap.SP_DirHomeIcon))
         local.clicked.connect(self.open_local_terminal)
         ssh.clicked.connect(self.quick_ssh)
-        saved.clicked.connect(lambda: self.left_tabs.setCurrentIndex(0))
+        saved.clicked.connect(lambda: self.show_sidebar_tab(0))
         centre = QVBoxLayout()
         centre.addWidget(title); centre.addWidget(subtitle); centre.addSpacing(18); centre.addWidget(local); centre.addWidget(ssh); centre.addWidget(saved)
         for label, kind in (("USB / UART Serial…", "serial"), ("Bluetooth Serial…", "bluetooth"), ("Telnet…", "telnet")):
@@ -4594,18 +4615,21 @@ class MainWindow(QMainWindow):
     def _build_menu(self):
         self.action_local = self._make_action("Local Terminal", self._std_icon(QStyle.StandardPixmap.SP_ComputerIcon), self.open_local_terminal, "Ctrl+Shift+L")
         self.action_ssh = self._make_action("Quick SSH…", self._std_icon(QStyle.StandardPixmap.SP_DriveNetIcon), self.quick_ssh, "Ctrl+Shift+S")
-        self.action_hosts = self._make_action("Saved Hosts", self._std_icon(QStyle.StandardPixmap.SP_DirHomeIcon), lambda: self.left_tabs.setCurrentIndex(0))
-        self.action_commands = self._make_action("Saved Commands", self._std_icon(QStyle.StandardPixmap.SP_FileDialogListView), lambda: self.left_tabs.setCurrentIndex(2))
+        self.action_hosts = self._make_action("Saved Hosts", self._std_icon(QStyle.StandardPixmap.SP_DirHomeIcon), lambda: self.show_sidebar_tab(0))
+        self.action_commands = self._make_action("Saved Commands", self._std_icon(QStyle.StandardPixmap.SP_FileDialogListView), lambda: self.show_sidebar_tab(2))
         self.action_paste = self._make_action("Paste", self._std_icon(QStyle.StandardPixmap.SP_DialogOpenButton), lambda: self.terminal.paste_to_terminal() if self.terminal else None, "Ctrl+Shift+V")
         self.action_find = self._make_action("Find…", self._std_icon(QStyle.StandardPixmap.SP_FileDialogContentsView), lambda: self.terminal.find_terminal() if self.terminal else None, "Ctrl+F")
         self.action_settings = self._make_action("Appearance & Terminal Settings…", self._std_icon(QStyle.StandardPixmap.SP_FileDialogDetailedView), self.edit_terminal_settings)
         self.action_file_home = self._make_action("Home", self._std_icon(QStyle.StandardPixmap.SP_DirHomeIcon), lambda: self.browser_home(self.mode == "ssh"))
         self.action_file_up = self._make_action("Up", self._std_icon(QStyle.StandardPixmap.SP_ArrowUp), self.browser_up)
         self.action_refresh = self._make_action("Refresh", self._std_icon(QStyle.StandardPixmap.SP_BrowserReload), lambda: self.browser_refresh(self.mode == "ssh"), "F5")
-        self.action_show_files = self._make_action("Show Files", self._std_icon(QStyle.StandardPixmap.SP_DirIcon), lambda: self.left_tabs.setCurrentIndex(1))
+        self.action_show_files = self._make_action("Show Files", self._std_icon(QStyle.StandardPixmap.SP_DirIcon), lambda: self.show_sidebar_tab(1))
         self.action_deletion_log = self._make_action("Deletion Log", self._std_icon(QStyle.StandardPixmap.SP_FileDialogInfoView), self.show_deletion_log, tip="Show files and folders deleted through PowerTerm")
         self.action_side_by_side = self._make_action("Side by Side\nSplit", self._terminal_layout_icon(True), self.toggle_side_by_side, "Ctrl+Alt+Right", "Toggle side-by-side terminal panes")
         self.action_side_by_side.setCheckable(True)
+        self.action_sidebar = self._make_action("Hide\nSidebar", self._std_icon(QStyle.StandardPixmap.SP_ArrowLeft), self.set_sidebar_visible, "Ctrl+Shift+B", "Hide the left sidebar (Ctrl+Shift+B)")
+        self.action_sidebar.setCheckable(True)
+        self.action_sidebar.setChecked(True)
         self.action_about = self._make_action("About and\nUpdates", self._std_icon(QStyle.StandardPixmap.SP_MessageBoxInformation), self.show_about, tip="Show the PowerTerm version and check GitHub releases")
 
         icon = self._std_icon(QStyle.StandardPixmap.SP_DriveNetIcon)
@@ -4639,6 +4663,8 @@ class MainWindow(QMainWindow):
         self.transfer_download.triggered.connect(self.download_selected_remote)
 
         view = self.menuBar().addMenu("&View")
+        view.addAction(self.action_sidebar)
+        view.addSeparator()
         view.addAction(self.action_show_files)
         view.addAction(self.action_hosts)
         view.addAction(self.action_commands)
@@ -4849,6 +4875,9 @@ class MainWindow(QMainWindow):
             settings_button,
         ]
 
+        self.sidebar_toggle_button = action_button(self.action_sidebar)
+        self.sidebar_toggle_button.setAccessibleName("Toggle left sidebar")
+        ribbon.addWidget(group("View", [self.sidebar_toggle_button]))
         ribbon.addWidget(group("Connection", connection_buttons))
         self.ribbon_terminal_group = group("Terminal", terminal_buttons)
         ribbon.addWidget(self.ribbon_terminal_group)
@@ -4867,6 +4896,26 @@ class MainWindow(QMainWindow):
         self.ribbon_paste = self.action_paste
         self.ribbon_find = self.action_find
         self.ribbon_side_by_side = self.action_side_by_side
+
+    def set_sidebar_visible(self, visible):
+        visible = bool(visible)
+        if visible != (not self.left_tabs.isHidden()):
+            if visible:
+                self.left_tabs.show()
+                available = max(1, self.main_splitter.width() - self.main_splitter.handleWidth())
+                self.main_splitter.setSizes([self._sidebar_width, max(1, available - self._sidebar_width)])
+            else:
+                self._sidebar_width = self.main_splitter.sizes()[0] or self._sidebar_width
+                self.left_tabs.hide()
+                self._focus_terminal()
+        self.action_sidebar.setChecked(visible)
+        self.action_sidebar.setText("Hide\nSidebar" if visible else "Show\nSidebar")
+        self.action_sidebar.setIcon(self._std_icon(QStyle.StandardPixmap.SP_ArrowLeft if visible else QStyle.StandardPixmap.SP_ArrowRight))
+        self.action_sidebar.setToolTip(("Hide" if visible else "Show") + " the left sidebar (Ctrl+Shift+B)")
+
+    def show_sidebar_tab(self, index):
+        self.set_sidebar_visible(True)
+        self.left_tabs.setCurrentIndex(index)
 
     def _update_ribbon_state(self):
         active = self.terminal is not None

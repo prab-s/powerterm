@@ -105,6 +105,16 @@ the transport module in Windows source kits and Linux builds. The experimental
 Flatpak enables device access for serial ports; host device permissions still
 apply.
 
+## Collapse the left sidebar
+
+Click **Hide Sidebar** at the left of the top ribbon, or press **Ctrl+Shift+B**,
+to hide the entire Hosts / Files / Saved Commands sidebar. The terminal takes
+the released space. The toggle stays visible as **Show Sidebar**; click it again
+to restore the selected tab and the previous sidebar width. Opening Saved Hosts,
+Show Files, or Saved Commands explicitly also restores the sidebar. Switching
+terminal sessions keeps your current sidebar visibility. Visibility is retained
+for the current application session. This change keeps version 0.1.3.
+
 ## Terminal Find
 
 `Ctrl+F` opens a persistent, modeless Find panel.
